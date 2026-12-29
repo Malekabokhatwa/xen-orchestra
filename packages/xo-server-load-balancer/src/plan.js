@@ -82,6 +82,20 @@ export function computeAverage(values, nPoints) {
   return tot === 0 ? undefined : sum / tot
 }
 
+// averages can be undefined or NaN when stats are missing: such values must not be used for
+// migration decisions
+export function hasValidAverages(averages, ...names) {
+  return averages !== undefined && names.every(name => Number.isFinite(averages[name]))
+}
+
+export function hasVmStats(vmsAverages, vm) {
+  return hasValidAverages(vmsAverages[vm.id], 'cpu', 'memory')
+}
+
+export function hasHostStats(hostsAverages, host) {
+  return hasValidAverages(hostsAverages[host.id], 'cpu', 'memoryFree')
+}
+
 function computeResourcesAverage(objects, objectsStats, nPoints) {
   const averages = {}
 
@@ -498,7 +512,13 @@ export default class Plan {
       // 2. Find destination host.
       const destinations = sortBy(
         // not subtracting VCPU_NUMBER_TOLERANCE to host.vcpuCount, to avoid situations where an overloaded host can't find a destination
-        filter(hostList, host => host.id !== sourceHost.id && host.vcpuCount / host.cpuCount < idealVcpuPerCpuRatio),
+        filter(
+          hostList,
+          host =>
+            host.id !== sourceHost.id &&
+            host.vcpuCount / host.cpuCount < idealVcpuPerCpuRatio &&
+            hasHostStats(hostsAverages, host)
+        ),
         [
           // trying to avoid migrations between pools
           host => host.poolId === sourceHost.poolId,
@@ -542,6 +562,7 @@ export default class Plan {
           filter(sourceVms, vm => {
             if (
               this._isVmInCooldown(vm) ||
+              !hasVmStats(vmsAverages, vm) ||
               hostsAverages[destinationHost.id].memoryFree < vmsAverages[vm.id].memory ||
               vm.CPUs.number > delta
             ) {
@@ -774,7 +795,10 @@ export default class Plan {
         const destinations = sortBy(
           filter(
             taggedHosts.hosts,
-            host => host.id !== sourceHost.id && host.tagCounts[tag] + 1 < sourceHost.tagCounts[tag]
+            host =>
+              host.id !== sourceHost.id &&
+              host.tagCounts[tag] + 1 < sourceHost.tagCounts[tag] &&
+              hasHostStats(hostsAverages, host)
           ),
           [
             host => host.tagCounts[tag],
@@ -801,7 +825,11 @@ export default class Plan {
           // don't exclude VMs with meaningful tags entirely: only avoid a destination that would
           // deteriorate the VM's affinity / vm-to-host affinity constraints
           const vms = filter(sourceVms, vm => {
-            if (this._isVmInCooldown(vm) || hostsAverages[destinationHost.id].memoryFree < vmsAverages[vm.id].memory) {
+            if (
+              this._isVmInCooldown(vm) ||
+              !hasVmStats(vmsAverages, vm) ||
+              hostsAverages[destinationHost.id].memoryFree < vmsAverages[vm.id].memory
+            ) {
               return false
             }
 
@@ -1138,10 +1166,16 @@ export default class Plan {
       )
       // Build VM list to migrate.
       // We try to migrate VMs with the targeted tag.
-      const sourceVms = filter(
-        sourceHost.vms,
-        vm => vm.xenTools && !this._isVmInCooldown(vm) && intersection(vm.tags, coalition).length > 0
-      )
+      const sourceVms = filter(sourceHost.vms, vm => {
+        if (!vm.xenTools || this._isVmInCooldown(vm) || intersection(vm.tags, coalition).length === 0) {
+          return false
+        }
+        if (!hasVmStats(vmsAverages, vm)) {
+          debugAffinity(`VM (${vm.id} "${vm.name_label}") has missing stats, skipping.`)
+          return false
+        }
+        return true
+      })
 
       debugAffinity(`VMs to migrate: ${sourceVms.map(vm => vm.name_label)}`)
 
@@ -1163,6 +1197,7 @@ export default class Plan {
         // if host can't receive all tagged VMs
         let loopCountdown = sortedHosts.length // a theoretically unnecessary safety against infinite while
         while (
+          !hasHostStats(hostsAverages, destinationHost) ||
           hostsAverages[destinationHost.id].memoryFree - vmsAverages[vm.id].memory <
             this._thresholds.memoryFree.critical ||
           hostsAverages[destinationHost.id].cpu + vmsAverages[vm.id].cpu > this._thresholds.cpu.critical
@@ -1231,6 +1266,12 @@ export default class Plan {
   }) {
     const promises = []
 
+    // without stats, there is no way to know whether enough resources would be freed
+    if (!hasHostStats(hostsAverages, crowdedHost)) {
+      debug(`Host (${crowdedHost.id}) has missing stats, cannot free up resources on it.`)
+      return { promises, success: false }
+    }
+
     // per-host counts of affinity/anti-affinity tagged VMs, to check whether a candidate destination
     // would deteriorate a VM's constraints, instead of blocking its migration entirely
     const allHosts = Object.values(idToHost)
@@ -1248,7 +1289,11 @@ export default class Plan {
     const candidateVms = sortBy(
       filter(
         Object.values(crowdedHost.vms),
-        vm => vm.xenTools && !this._isVmInCooldown(vm) && intersection(vm.tags, immovableTags).length === 0
+        vm =>
+          vm.xenTools &&
+          !this._isVmInCooldown(vm) &&
+          intersection(vm.tags, immovableTags).length === 0 &&
+          hasVmStats(vmsAverages, vm)
       ),
       [vm => -vmsAverages[vm.id].memory] // try to migrate bigger VMs first to minimize the number of migrations
     )
@@ -1278,6 +1323,7 @@ export default class Plan {
         }
         const destinationAverages = hostsAverages[host.id]
         return (
+          hasHostStats(hostsAverages, host) &&
           destinationAverages.cpu + vmAverages.cpu <= this._thresholds.cpu.critical &&
           destinationAverages.memoryFree - vmAverages.memory >= this._thresholds.memoryFree.critical
         )
@@ -1571,6 +1617,10 @@ export default class Plan {
       debugVmToHostAffinity(`VM (${vm.id} "${vm.name_label}") is in cooldown, skipping.`)
       return promises
     }
+    if (!hasVmStats(vmsAverages, vm)) {
+      debugVmToHostAffinity(`VM (${vm.id} "${vm.name_label}") has missing stats, skipping.`)
+      return promises
+    }
 
     const vmTags = intersection(vm.tags, this._vmToHostAffinityTags)
     let eligibleHosts = allHosts.filter(host => vmTags.some(tag => host.tags.includes(tag)))
@@ -1591,6 +1641,7 @@ export default class Plan {
     let destinationHost = eligibleHosts.find(host => {
       const destinationAverages = hostsAverages[host.id]
       return (
+        hasHostStats(hostsAverages, host) &&
         destinationAverages.cpu + vmAverages.cpu <= this._thresholds.cpu.critical &&
         destinationAverages.memoryFree - vmAverages.memory >= this._thresholds.memoryFree.critical
       )

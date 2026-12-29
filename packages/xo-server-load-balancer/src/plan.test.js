@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test'
 import { strict as assert } from 'node:assert'
 
-import Plan, { computeAverage } from './plan.js'
+import Plan, { computeAverage, hasValidAverages } from './plan.js'
 
 function createPlan() {
   const plan = new Plan(undefined, undefined, undefined, {})
@@ -98,5 +98,18 @@ describe('computeAverage', function () {
 
   it('uses all values when nPoints exceeds their count', function () {
     assert.equal(computeAverage([1, 3], 30), 2)
+  })
+})
+
+describe('hasValidAverages', function () {
+  it('accepts finite values, including 0', function () {
+    assert.equal(hasValidAverages({ cpu: 0, memory: 12 }, 'cpu', 'memory'), true)
+  })
+
+  it('rejects undefined, NaN or missing values', function () {
+    assert.equal(hasValidAverages(undefined, 'cpu'), false)
+    assert.equal(hasValidAverages({ cpu: undefined }, 'cpu'), false)
+    assert.equal(hasValidAverages({ cpu: NaN }, 'cpu'), false)
+    assert.equal(hasValidAverages({ cpu: 1 }, 'cpu', 'memory'), false)
   })
 })
