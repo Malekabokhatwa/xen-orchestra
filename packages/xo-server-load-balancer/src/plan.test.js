@@ -113,3 +113,63 @@ describe('hasValidAverages', function () {
     assert.equal(hasValidAverages({ cpu: 1 }, 'cpu', 'memory'), false)
   })
 })
+
+describe('_canAccessVmStorage', function () {
+  const objects = {
+    host: { id: 'host', $poolId: 'pool', $PBDs: ['shared-pbd', 'detached-pbd'] },
+    otherPoolHost: { id: 'otherPoolHost', $poolId: 'otherPool', $PBDs: [] },
+    'shared-pbd': { id: 'shared-pbd', SR: 'shared-sr', attached: true },
+    'detached-pbd': { id: 'detached-pbd', SR: 'detached-sr', attached: false },
+    'shared-vdi': { id: 'shared-vdi', $SR: 'shared-sr' },
+    'local-vdi': { id: 'local-vdi', $SR: 'local-sr' },
+    'detached-vdi': { id: 'detached-vdi', $SR: 'detached-sr' },
+    'shared-vbd': { id: 'shared-vbd', VDI: 'shared-vdi' },
+    'local-vbd': { id: 'local-vbd', VDI: 'local-vdi' },
+    'detached-vbd': { id: 'detached-vbd', VDI: 'detached-vdi' },
+    'empty-cd-vbd': { id: 'empty-cd-vbd', VDI: undefined },
+    'null-cd-vbd': { id: 'null-cd-vbd', VDI: null },
+    'unknown-vdi-vbd': { id: 'unknown-vdi-vbd', VDI: 'unknown-vdi' },
+  }
+  const plan = new Plan(
+    {
+      getObject: id => {
+        if (objects[id] === undefined) {
+          throw new Error(`no such object ${id}`)
+        }
+        return objects[id]
+      },
+    },
+    undefined,
+    undefined,
+    {}
+  )
+  const vm = (...$VBDs) => ({ $poolId: 'pool', $VBDs })
+
+  it('accepts a host which can access all the VM SRs', function () {
+    assert.equal(plan._canAccessVmStorage(vm('shared-vbd', 'empty-cd-vbd', 'null-cd-vbd'), 'host'), true)
+  })
+
+  it('rejects a host which cannot access one of the VM SRs', function () {
+    assert.equal(plan._canAccessVmStorage(vm('shared-vbd', 'local-vbd'), 'host'), false)
+  })
+
+  it('rejects a host whose PBD on the VM SR is not attached', function () {
+    assert.equal(plan._canAccessVmStorage(vm('detached-vbd'), 'host'), false)
+  })
+
+  it('rejects a host when a VM VDI cannot be resolved', function () {
+    assert.equal(plan._canAccessVmStorage(vm('shared-vbd', 'unknown-vdi-vbd'), 'host'), false)
+  })
+
+  it('rejects a host when a VM VBD cannot be resolved', function () {
+    assert.equal(plan._canAccessVmStorage(vm('shared-vbd', 'unknown-vbd'), 'host'), false)
+  })
+
+  it('accepts a host in another pool', function () {
+    assert.equal(plan._canAccessVmStorage(vm('local-vbd'), 'otherPoolHost'), true)
+  })
+
+  it('rejects an unknown host', function () {
+    assert.equal(plan._canAccessVmStorage(vm('shared-vbd'), 'unknownHost'), false)
+  })
+})
